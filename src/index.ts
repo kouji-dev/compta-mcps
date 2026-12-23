@@ -6,50 +6,71 @@ import { cegidServer } from './cegid'
 import { silaeServer } from './silae'
 
 export type Env = {
-  CEGID_SUBSCRIPTION_KEY?: string
-  CEGID_API_KEY?: string
-  MCP_TOKEN?: string
+  CEGID_SUBSCRIPTION_KEY: string
+  CEGID_API_KEY: string
+  CEGID_MCP_TOKEN: string
+  SILAE_CLIENT_ID: string
+  SILAE_CLIENT_SECRET: string
+  SILAE_SUBSCRIPTION_KEY: string
+  SILAE_MCP_TOKEN: string
+  // TEST ONLY: "true" lets the AI pass the API keys as tool parameters, without an access token.
+  KEYS_AS_PARAMS?: string
+  // Only for Silae's test environment, which has its own addresses.
+  SILAE_TOKEN_URL?: string
+  SILAE_API_URL?: string
+  SILAE_SCOPE?: string
 }
+
+// One token per server, so that access to the accounting does not open the payroll.
+const servers: { path: string; create: (env: Env, keysAsParams: boolean) => McpServer; token: keyof Env; secrets: (keyof Env)[] }[] = [
+  {
+    path: '/cegid-loop/mcp',
+    create: cegidServer,
+    token: 'CEGID_MCP_TOKEN',
+    secrets: ['CEGID_SUBSCRIPTION_KEY', 'CEGID_API_KEY'],
+  },
+  {
+    path: '/silae/mcp',
+    create: silaeServer,
+    token: 'SILAE_MCP_TOKEN',
+    secrets: ['SILAE_CLIENT_ID', 'SILAE_CLIENT_SECRET', 'SILAE_SUBSCRIPTION_KEY'],
+  },
+]
+
+// Any stored secret turns this off for that server, so stored keys are never reachable without the token.
+const keysAsParams = (env: Env, names: (keyof Env)[]) =>
+  env.KEYS_AS_PARAMS === 'true' && names.every((name) => !env[name])
 
 const app = new Hono<{ Bindings: Env }>()
-
-// Stateless: a new server per request, so no session storage is needed.
-async function serve(server: McpServer, request: Request) {
-  const transport = new WebStandardStreamableHTTPServerTransport({
-    sessionIdGenerator: undefined,
-    enableJsonResponse: true,
-  })
-  await server.connect(transport)
-  return transport.handleRequest(request)
-}
 
 app.get('/', (c) =>
   c.json({
     name: 'compta-mcps',
     notice: 'Unofficial. Not affiliated with Cegid or Silae.',
-    servers: {
-      '/cegid-loop/mcp': c.env.CEGID_SUBSCRIPTION_KEY || c.env.CEGID_API_KEY ? 'live' : 'mock',
-      '/silae/mcp': 'mock',
-    },
+    servers: servers.map((s) => s.path),
   }),
 )
 
-// Without a session there is nothing to stream or delete: POST only.
-app.on(['GET', 'DELETE'], ['/cegid-loop/mcp', '/silae/mcp'], (c) =>
-  c.json({ error: 'Method not allowed' }, 405, { Allow: 'POST' }),
-)
+for (const { path, create, token, secrets } of servers) {
+  app.use(path, async (c, next) => {
+    if (keysAsParams(c.env, [token, ...secrets])) return next()
+    const missing = [token, ...secrets].filter((name) => !c.env[name])
+    if (missing.length) return c.json({ error: `Not configured, missing: ${missing.join(', ')}` }, 503)
+    return bearerAuth({ token: c.env[token]! })(c as Context, next)
+  })
 
-// Mock mode is open (fake data). Any Cegid key switches to live, which must never be served without a token.
-app.use('/cegid-loop/mcp', async (c, next) => {
-  const { CEGID_SUBSCRIPTION_KEY, CEGID_API_KEY, MCP_TOKEN } = c.env
-  if (!CEGID_SUBSCRIPTION_KEY && !CEGID_API_KEY) return next()
-  if (!CEGID_SUBSCRIPTION_KEY || !CEGID_API_KEY || !MCP_TOKEN) {
-    return c.json({ error: 'Live mode needs CEGID_SUBSCRIPTION_KEY, CEGID_API_KEY and MCP_TOKEN' }, 503)
-  }
-  return bearerAuth({ token: MCP_TOKEN })(c as Context, next)
-})
+  app.post(path, async (c) => {
+    // Stateless: a new server per request, so no session storage is needed.
+    const transport = new WebStandardStreamableHTTPServerTransport({
+      sessionIdGenerator: undefined,
+      enableJsonResponse: true,
+    })
+    await create(c.env, keysAsParams(c.env, [token, ...secrets])).connect(transport)
+    return transport.handleRequest(c.req.raw)
+  })
 
-app.post('/cegid-loop/mcp', (c) => serve(cegidServer(c.env), c.req.raw))
-app.post('/silae/mcp', (c) => serve(silaeServer(), c.req.raw))
+  // Without a session there is nothing to stream or delete.
+  app.all(path, (c) => c.json({ error: 'Method not allowed' }, 405, { Allow: 'POST' }))
+}
 
 export default app

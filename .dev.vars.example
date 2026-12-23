@@ -1,6 +1,18 @@
-# Copy to .dev.vars for local live mode. Leave the file out entirely for mock mode.
+# Copy to .dev.vars for local use. A server stays off (503) until all its values are set.
+
 CEGID_SUBSCRIPTION_KEY=
 # Format: key:clientSecret
 CEGID_API_KEY=
 # Long random value; MCP clients send it as "Authorization: Bearer <token>"
-MCP_TOKEN=
+CEGID_MCP_TOKEN=
+
+SILAE_CLIENT_ID=
+SILAE_CLIENT_SECRET=
+SILAE_SUBSCRIPTION_KEY=
+# Must differ from CEGID_MCP_TOKEN
+SILAE_MCP_TOKEN=
+
+# Silae test environment only: the three values Silae sends you. Remove for production.
+# SILAE_TOKEN_URL=
+# SILAE_API_URL=
+# SILAE_SCOPE=

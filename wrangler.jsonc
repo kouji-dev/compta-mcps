@@ -3,5 +3,7 @@
   "name": "compta-mcps",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-17",
-  "compatibility_flags": ["nodejs_compat"]
+  "compatibility_flags": ["nodejs_compat"],
+  // TEST ONLY: the AI passes the API keys as tool parameters. Remove before real use. See README.
+  "vars": { "KEYS_AS_PARAMS": "true" }
 }
