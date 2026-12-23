@@ -1,0 +1,6 @@
+# Copy to .dev.vars for local live mode. Leave the file out entirely for mock mode.
+CEGID_SUBSCRIPTION_KEY=
+# Format: key:clientSecret
+CEGID_API_KEY=
+# Long random value; MCP clients send it as "Authorization: Bearer <token>"
+MCP_TOKEN=
