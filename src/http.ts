@@ -10,13 +10,13 @@ export class HttpError extends Error {
 const RETRYABLE = [429, 502, 503, 504]
 const MAX_WAIT_SECONDS = 10
 
-// Only for calls that are safe to repeat: every call in this project is a read.
-export async function fetchJson(url: string, init: RequestInit): Promise<unknown> {
+// Pass attempts = 1 for a call that is not safe to repeat.
+export async function fetchJson(url: string, init: RequestInit, attempts = 3): Promise<unknown> {
   for (let attempt = 1; ; attempt++) {
     const response = await fetch(url, { ...init, signal: AbortSignal.timeout(25_000) })
     if (response.ok) return response.json()
     const wait = Number(response.headers.get('Retry-After')) || attempt
-    if (attempt === 3 || !RETRYABLE.includes(response.status) || wait > MAX_WAIT_SECONDS) {
+    if (attempt >= attempts || !RETRYABLE.includes(response.status) || wait > MAX_WAIT_SECONDS) {
       throw new HttpError(response.status, await response.text())
     }
     await response.body?.cancel()

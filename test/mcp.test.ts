@@ -56,10 +56,11 @@ async function tool(name: string, args: object, env: object = ENV) {
 }
 const body = (call: Call) => JSON.parse(call.init.body as string)
 
-test.each([[CEGID, 'cegid-token', 3], [SILAE, 'silae-token', 5]])('%s lists read-only tools', async (path, token, count) => {
+test.each([[CEGID, 'cegid-token', 16], [SILAE, 'silae-token', 5]])('%s lists its tools, read-only except the FEC start', async (path, token, count) => {
   const { result } = (await (await post(path, 'tools/list', {}, token)).json()) as any
   expect(result.tools).toHaveLength(count)
-  expect(result.tools.every((t: any) => t.annotations.readOnlyHint)).toBe(true)
+  expect(result.tools.filter((t: any) => !t.annotations.readOnlyHint).map((t: any) => t.name)).toEqual(
+    path === CEGID ? ['cegid_start_fec_export'] : [])
 })
 
 test('each server needs its own token and its full configuration', async () => {
@@ -130,7 +131,10 @@ test('cegid balance: posts the query, unwraps the response, validates the period
   expect(data).toEqual({ accounts: [{ numero: '12000000', solde: -5 }], truncated: false })
   expect(calls[0].init.method).toBe('POST')
   expect(body(calls[0])).toEqual({ codeDossier: 'ABC', period: 'N1' })
-  for (const args of [{}, { dateStart: '2026-01-01' }, { period: 'N', dateStart: '2026-01-01', dateEnd: '2026-02-01' }]) {
+  for (const args of [
+    {}, { dateStart: '2026-01-01' }, { period: 'N', dateStart: '2026-01-01', dateEnd: '2026-02-01' }, { period: 'S' },
+    { period: 'N', type: 'third_party' }, { period: 'N', accountType: 'customer' }, { period: 'N', axe: 'A' },
+  ]) {
     expect((await tool('cegid_get_balance', { codeDossier: 'ABC', ...args })).isError).toBe(true)
   }
   expect(calls).toHaveLength(1)
@@ -207,4 +211,115 @@ test('silae errors: the documented message is passed on', async () => {
   const { isError, text } = await tool('silae_list_emplois', { numeroDossier: 'D1', matriculeSalarie: '1' })
   expect(isError).toBe(true)
   expect(text).toContain('Aucun bulletin ne correspond')
+})
+
+const UUID = '1cb682a7-b7e7-4700-a0a3-f1325b15be42'
+const X = { codeDossier: 'X' }
+const paged = { take: '50', skip: '0' }
+
+// Each Cegid read: the arguments, then the exact request expected.
+test.each<[string, object, string, string, object]>([
+  ['cegid_list_dossiers', X, 'GET', 'dossierClient', { codeDossier: 'cabinet', filter: 'codeDossier == "X"', ...paged }],
+  ['cegid_list_setup', { ...X, type: 'comptes', code: '401' }, 'GET', 'compte', { ...X, filter: 'numero == "401"', ...paged }],
+  ['cegid_list_setup', { ...X, type: 'journaux' }, 'GET', 'journal', { ...X, ...paged }],
+  ['cegid_list_setup', { ...X, type: 'tva' }, 'GET', 'tva', { ...X, ...paged }],
+  ['cegid_list_setup', { ...X, type: 'axes' }, 'GET', 'axe', { ...X, ...paged }],
+  ['cegid_list_setup', { ...X, type: 'sections', code: 'SECA@AXE' }, 'GET', 'section', { ...X, filter: 'code == "SECA@AXE"', ...paged }],
+  ['cegid_list_setup', { ...X, type: 'periodes' }, 'GET', 'periode', { ...X, ...paged }],
+  ['cegid_list_third_parties', { ...X, type: 'clients' }, 'GET', 'tiersClient', { ...X, ...paged }],
+  ['cegid_list_third_parties', { ...X, type: 'fournisseurs' }, 'GET', 'tiersFournisseur', { ...X, ...paged }],
+  ['cegid_list_third_parties', { ...X, type: 'salaries' }, 'GET', 'tiersSalarie', { ...X, ...paged }],
+  ['cegid_list_third_parties', { ...X, type: 'divers' }, 'GET', 'tiersDivers', { ...X, ...paged }],
+  ['cegid_get_dossier', X, 'GET', 'DossierComplet', X],
+  ['cegid_get_dossier', { ...X, type: 'etablissements' }, 'GET', 'etablissementComplet', X],
+  ['cegid_get_dossier', { ...X, type: 'etablissements_juridiques' }, 'GET', 'etablissementJuridique', X],
+  ['cegid_list_collaborateurs', {}, 'GET', 'collaborateurCabinet', { codeDossier: 'cabinet', ...paged }],
+  ['cegid_list_collaborateurs', { dossierId: UUID }, 'GET', 'CollaborateurDossierCabinet', { codeDossier: 'cabinet', filter: `dossierId == "${UUID}"`, ...paged }],
+  ['cegid_list_imports', X, 'GET', 'historiqueImport', { ...X, ...paged }],
+  ['cegid_list_missions', { dossierId: UUID }, 'GET', 'LettresDeMissions', { codeDossier: 'cabinet', filter: `entite.objectId == "${UUID}"`, ...paged }],
+  ['cegid_list_missions', { lettreMissionId: UUID }, 'GET', 'giActivitesMission', { codeDossier: 'cabinet', filter: `lettreMissionId == "${UUID}"`, ...paged }],
+  ['cegid_list_access', { by: 'offers', ...X }, 'POST', 'collaborativeOffer/listCollaborativeOffers', { ...X, ...paged }],
+  ['cegid_list_access', { by: 'contact', email: 'a@b.fr' }, 'POST', 'provisionningCollab/getDossiersByInterlocuteur', {}],
+  ['cegid_list_access', { by: 'api_key' }, 'POST', 'loopHub/getDossiersByApiKey', {}],
+  ['cegid_list_firm', { type: 'engagements' }, 'GET', 'engagement', { codeDossier: 'cabinet', ...paged }],
+  ['cegid_list_firm', { type: 'groupes' }, 'GET', 'groupe', { codeDossier: 'cabinet', ...paged }],
+  ['cegid_list_firm', { type: 'agences' }, 'GET', 'AgenceCabinet', { codeDossier: 'cabinet', ...paged }],
+])('%s %j calls %s %s', async (name, args, method, path, query) => {
+  upstream(json([{ email: 'private@x.fr', telephone: '0600000000', rib: ['FR76'] }]))
+  const { isError, text } = await tool(name, args)
+  expect(isError).toBeUndefined()
+  const { url, init } = calls[0]
+  expect([init.method, url.pathname]).toEqual([method, `/loop-api-publiques/${path}`])
+  expect(Object.fromEntries(url.searchParams)).toEqual(query)
+  if (!('type' in args && args.type === 'periodes')) expect(text).not.toMatch(/private@|0600000000|FR76/)
+})
+
+test.each([
+  ['cegid_get_balance', { type: 'detailed', period: 'N' }, 'getBalanceGeneralDeveloped', { period: 'N' }],
+  ['cegid_get_balance', { type: 'third_party', accountType: 'customer', period: 'S', dateEnd: '2026-06-30' }, 'getBalanceThirdParty',
+    { accountType: 'customer', period: 'S', dateEnd: '2026-06-30T00:00:00Z' }],
+  ['cegid_get_balance', { type: 'analytical', period: 'N', axe: 'A' }, 'getAnalyticalBalance', { period: 'N', axe: 'A' }],
+  ['cegid_compare_balance', {}, 'getBalanceCompared', { period: 'N' }],
+  ['cegid_compare_balance', { period: 'S', dateEnd: '2026-06-30' }, 'getBalanceCompared', { period: 'S', dateEnd: '2026-06-30' }],
+  ['cegid_compare_balance', { type: 'review' }, 'getBalanceRevision', {}],
+])('%s %j posts to %s', async (name, args, path, expected) => {
+  upstream(json({ data: { result: { data: [{ numero: '1', Exercice_2025: 5, objectId: 'u' }] } } }))
+  const { data } = await tool(name, { ...X, ...args })
+  expect(data.accounts).toEqual([{ numero: '1', Exercice_2025: 5 }])
+  expect(calls[0].url.pathname).toBe(`/loop-api-publiques/${path}`)
+  expect(body(calls[0])).toEqual({ ...X, ...expected })
+})
+
+test('cegid: the three response shapes are read, an unknown one is an error', async () => {
+  const row = { code: 'A', objectId: 'u' }
+  for (const response of [[row], { data: [row] }, row]) {
+    upstream(json(response))
+    expect((await tool('cegid_list_firm', { type: 'groupes' })).data.rows).toEqual([{ code: 'A' }])
+  }
+  upstream(json({ message: 'odd' }))
+  expect((await tool('cegid_list_firm', { type: 'groupes' })).isError).toBe(true)
+})
+
+test('cegid applications and import status keep only the documented fields', async () => {
+  upstream(json({ total: 1, folders: [{ folderCode: 'X', applications: [{ appName: 'A' }], other: 1 }] }))
+  expect((await tool('cegid_list_applications', X)).data).toEqual({ total: 1, rows: [{ folderCode: 'X', applications: [{ appName: 'A' }] }] })
+  upstream(json({ id: 'i', status: 4, data: { file_owner: 'private' } }))
+  expect((await tool('cegid_get_import_status', { accountingImportRequestId: 'i' })).data).toEqual({ id: 'i', status: 4 })
+})
+
+test('cegid: invalid combinations and filter injection never reach the API', async () => {
+  upstream(json([]))
+  for (const [name, args] of [
+    ['cegid_compare_balance', { ...X, period: 'S' }],
+    ['cegid_compare_balance', { ...X, type: 'review', period: 'N' }],
+    ['cegid_list_missions', {}],
+    ['cegid_list_missions', { dossierId: UUID, lettreMissionId: UUID }],
+    ['cegid_list_access', { by: 'contact' }],
+    ['cegid_list_access', { by: 'api_key', ...X }],
+    ['cegid_list_setup', { ...X, type: 'periodes', code: '1' }],
+    ['cegid_list_third_parties', { ...X, type: 'clients', code: 'A" || "1"=="1' }],
+    ['cegid_list_collaborateurs', { dossierId: 'x" || "1"=="1' }],
+  ] as const) expect((await tool(name, args)).isError, name).toBe(true)
+  expect(calls).toHaveLength(0)
+})
+
+test('fec export: started once, never retried', async () => {
+  const args = { ...X, periodeObjectId: UUID, dateEnd: '2026-11-30' }
+  upstream(json({ demandeId: UUID }, 202))
+  expect((await tool('cegid_start_fec_export', args)).data).toEqual({ demandeId: UUID })
+  expect(body(calls[0])).toEqual({ periodeObjectId: UUID, dateFinGeneration: '2026-11-30T00:00:00Z' })
+  upstream(json({}, 503, { 'Retry-After': '0.01' }))
+  expect((await tool('cegid_start_fec_export', args)).isError).toBe(true)
+  expect(calls).toHaveLength(2)
+})
+
+test('fec export: gives the link once finished, without following it', async () => {
+  const args = { ...X, demandeId: UUID }
+  upstream(json({ statut: 'EnCours' }))
+  expect((await tool('cegid_get_fec_export', args)).data).toEqual({ statut: 'EnCours' })
+  upstream(json({ statut: 'Terminee' }), () => new Response(null, { status: 302, headers: { Location: 'https://files/x.zip' } }))
+  expect((await tool('cegid_get_fec_export', args)).data).toEqual({ statut: 'Terminee', downloadUrl: 'https://files/x.zip' })
+  expect(calls.at(-1)!.init.redirect).toBe('manual')
+  upstream(json({ statut: 'Terminee' }), json({}, 410))
+  expect((await tool('cegid_get_fec_export', args)).text).toContain('no longer available')
 })

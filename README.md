@@ -1,6 +1,6 @@
 # compta-mcps
 
-Two small, read-only [MCP](https://modelcontextprotocol.io) servers for French accounting and payroll tools,
+Two small [MCP](https://modelcontextprotocol.io) servers for French accounting and payroll tools,
 in one [Hono](https://hono.dev) app on Cloudflare Workers.
 
 **Unofficial.** Not affiliated with, or endorsed by, Cegid or Silae.
@@ -17,8 +17,19 @@ Both call the real APIs. There is no demo data.
 | Tool | Returns |
 |---|---|
 | `cegid_list_dossiers` | Client files |
-| `cegid_get_balance` | Trial balance, by fiscal period or date range |
+| `cegid_get_balance` | Trial balance: general, detailed, third-party (who owes what) or analytical |
+| `cegid_compare_balance` | Two periods side by side, or the year-end review balance |
 | `cegid_list_ecritures` | Accounting entry lines, filtered |
+| `cegid_list_setup` | Accounts, journals, VAT codes, axes, sections, fiscal periods |
+| `cegid_list_third_parties` | Customers, suppliers, employees, others |
+| `cegid_get_dossier` | SIREN and legal form, establishments, legal registration |
+| `cegid_list_collaborateurs` | Firm staff, or staff on one file |
+| `cegid_list_applications` | Applications active on each file |
+| `cegid_list_imports`, `cegid_get_import_status` | Import history, progress of one import |
+| `cegid_list_missions` | Engagement letters and their activities |
+| `cegid_list_access` | Files by collaborative offer, by contact or by API key |
+| `cegid_list_firm` | Engagements, groups, offices (**paid Cabinet key**) |
+| `cegid_start_fec_export`, `cegid_get_fec_export` | Full ledger as a FEC file (**beta** at Cegid) |
 | `silae_list_dossiers` | Payroll files, searchable by name |
 | `silae_list_salaries` | Employees active on a date |
 | `silae_list_emplois` | An employee's jobs; payslips are attached to a job |
@@ -162,11 +173,13 @@ To run it locally with real keys, copy `.dev.vars.example` to `.dev.vars` (gitig
 
 - **Never run with valid keys yet.** Addresses and login formats were checked against the real servers, but field names come from the documentation. Compare the first results with what Loop and Silae show on screen.
 - **One shared token per server.** No per-user access and no audit log: everyone holding a token sees every file its keys can read. Change the token when someone leaves.
-- **What reaches the AI provider:** employee names, pay amounts, company names and entry labels. Social security numbers, emails and Cegid contact details are removed.
-- **Cegid entries:** 100 lines per call, general and opening entries only, matched and unmatched lines in separate queries. A full ledger needs Cegid's FEC export (in beta), not included.
+- **What reaches the AI provider:** employee names, pay amounts, company names and entry labels. Social security numbers, bank details, phone numbers and postal addresses are removed. Emails too, except the contacts' ones in `cegid_list_access`.
+- **Cegid entries:** 100 lines per call, general and opening entries only, matched and unmatched lines in separate queries. For a full ledger, use the FEC export.
+- **Cegid FEC export:** one per client file per day, provisional only, in beta. The download link gives the whole ledger to anyone who has it. The period id comes from a Cegid function missing from their guide, which could change.
+- **Paid functions:** `cegid_list_firm` needs the Cabinet key (P04454), and `cegid_list_missions` may too. Without it, Cegid refuses the call.
 - **Cegid balance:** cut at 500 accounts, with `truncated: true`. Narrow it with `accountStart` and `accountEnd`.
 - **Silae maintenance:** calls may fail every day from 01:00 to 05:00, Paris time.
 - **Silae payslips:** without `indicePeriode`, Silae returns the first payslip generated that month, which may not be the final one.
-- **Failures:** calls time out after 25 seconds. Temporary errors (429, 502, 503, 504) are tried 3 times in total, unless the API asks for a wait over 10 seconds.
-- **Read-only.** Nothing can be created, changed or deleted.
+- **Failures:** calls time out after 25 seconds. Temporary errors (429, 502, 503, 504) are tried 3 times in total (never for starting a FEC export), unless the API asks for a wait over 10 seconds.
+- **No changes to the books.** Nothing can be created, edited or deleted in Loop or Silae. The only action is starting a FEC export.
 - **Cloudflare free plan** has daily request and CPU limits; past them, requests fail until reset.
