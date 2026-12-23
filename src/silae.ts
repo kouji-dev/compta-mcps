@@ -2,7 +2,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { z } from 'zod'
 import { fetchJson, HttpError } from './http'
 import type { Env } from './index'
-import { pick, result } from './result'
+import { pick, result, secretParam } from './result'
 
 // Silae only allows AI tools on an approved "modèle 1A" configuration. See README before setting any key.
 const TOKEN_URL = 'https://payroll-api-auth.silae.fr/oauth2/v2.0/token'
@@ -16,10 +16,19 @@ const matriculeSalarie = z.string().min(1).describe('Employee number, from silae
 const identifiantEmploi = z.number().int().describe('Job id, from silae_list_emplois')
 const month = z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/).describe('YYYY-MM')
 
+const KEYS = {
+  SILAE_CLIENT_ID: secretParam('Silae API ClientID'),
+  SILAE_CLIENT_SECRET: secretParam('Silae API ClientSecret'),
+  SILAE_SUBSCRIPTION_KEY: secretParam('Silae API access configuration key (SubscriptionKey)'),
+}
+
 // Kept between requests: Silae limits token requests and asks for tokens to be reused for their 60 minutes.
-let cached: { value: string; expiresAt: number } | undefined
+const tokens = new Map<string, { value: string; expiresAt: number }>()
+// The secret is part of the key: knowing someone's client id must not be enough to use their token.
+const cacheKey = (env: Env) => JSON.stringify([env.SILAE_TOKEN_URL, env.SILAE_CLIENT_ID, env.SILAE_CLIENT_SECRET])
 
 async function accessToken(env: Env) {
+  const cached = tokens.get(cacheKey(env))
   if (cached && cached.expiresAt > Date.now() + 60_000) return cached.value
   const token = (await fetchJson(env.SILAE_TOKEN_URL || TOKEN_URL, {
     method: 'POST',
@@ -31,8 +40,9 @@ async function accessToken(env: Env) {
     }),
   })) as { access_token?: string; expires_in?: number | string }
   if (!token.access_token) throw new Error('Silae returned no access token')
-  cached = { value: token.access_token, expiresAt: Date.now() + Number(token.expires_in ?? 0) * 1000 }
-  return cached.value
+  if (tokens.size >= 100) tokens.clear()
+  tokens.set(cacheKey(env), { value: token.access_token, expiresAt: Date.now() + Number(token.expires_in ?? 0) * 1000 })
+  return token.access_token
 }
 
 async function call(env: Env, path: string, dossier: string, body: object) {
@@ -51,8 +61,7 @@ async function call(env: Env, path: string, dossier: string, body: object) {
   try {
     return (await send().catch((error) => {
       // The token may have been revoked before its expiry: try once with a new one.
-      if (!(error instanceof HttpError) || error.status !== 401 || !cached) throw error
-      cached = undefined
+      if (!(error instanceof HttpError) || error.status !== 401 || !tokens.delete(cacheKey(env))) throw error
       return send()
     })) as Record<string, unknown>
   } catch (error) {
@@ -78,7 +87,9 @@ const LIGNE = [
 ]
 const ETATS = { inactif: 0, en_montage: 1, en_production: 2 }
 
-export function silaeServer(env: Env) {
+export function silaeServer(env: Env, keysAsParams: boolean) {
+  // Without test mode the schema has no key fields, so any key sent by the model is dropped.
+  const keyParams = (keysAsParams ? KEYS : {}) as typeof KEYS
   const server = new McpServer({ name: 'silae-unofficial', version: '1.0.0' })
 
   server.registerTool(
@@ -86,6 +97,7 @@ export function silaeServer(env: Env) {
     {
       description: 'List payroll client files (dossiers) in Silae. Start here to get a numeroDossier.',
       inputSchema: {
+        ...keyParams,
         search: z.string().optional().describe('Part of the company name or file number'),
         etat: z.enum(['inactif', 'en_montage', 'en_production']).default('en_production'),
         take: z.number().int().min(1).max(100).default(50),
@@ -93,8 +105,8 @@ export function silaeServer(env: Env) {
       },
       annotations,
     },
-    async ({ search = '', etat, take, skip }) => {
-      const { listeDossiers } = await call(env, 'InfosTechniquesDossiers/ListeDossiers', '', {
+    async ({ search = '', etat, take, skip, ...keys }) => {
+      const { listeDossiers } = await call({ ...env, ...keys }, 'InfosTechniquesDossiers/ListeDossiers', '', {
         typeDossiers: 0,
         etatDossier: ETATS[etat],
       })
@@ -109,11 +121,11 @@ export function silaeServer(env: Env) {
     'silae_list_salaries',
     {
       description: 'List the employees of a payroll file who are active on a given date.',
-      inputSchema: { numeroDossier, date: z.iso.date().describe('YYYY-MM-DD') },
+      inputSchema: { ...keyParams, numeroDossier, date: z.iso.date().describe('YYYY-MM-DD') },
       annotations,
     },
-    async ({ numeroDossier, date }) => {
-      const { listeSalariesInformations } = await call(env, 'InfosSalaries/ListeSalaries', numeroDossier, {
+    async ({ numeroDossier, date, ...keys }) => {
+      const { listeSalariesInformations } = await call({ ...env, ...keys }, 'InfosSalaries/ListeSalaries', numeroDossier, {
         numeroDossier,
         listeSalariesOptions: { optionActifALaDate: `${date}T00:00:00` },
       })
@@ -126,11 +138,11 @@ export function silaeServer(env: Env) {
     'silae_list_emplois',
     {
       description: 'List the jobs (contracts) of an employee, past and current. Payslips are attached to a job.',
-      inputSchema: { numeroDossier, matriculeSalarie },
+      inputSchema: { ...keyParams, numeroDossier, matriculeSalarie },
       annotations,
     },
-    async ({ numeroDossier, matriculeSalarie }) => {
-      const { syntheseCarriere } = await call(env, 'InfosSalaries/SalarieSyntheseCarriere', numeroDossier, {
+    async ({ numeroDossier, matriculeSalarie, ...keys }) => {
+      const { syntheseCarriere } = await call({ ...env, ...keys }, 'InfosSalaries/SalarieSyntheseCarriere', numeroDossier, {
         numeroDossier,
         matriculeSalarie,
       })
@@ -143,11 +155,11 @@ export function silaeServer(env: Env) {
     {
       description:
         'List which payslips exist for an employee\'s job over a range of months. A month can have several, each with its own indicePeriode.',
-      inputSchema: { numeroDossier, matriculeSalarie, identifiantEmploi, monthStart: month, monthEnd: month },
+      inputSchema: { ...keyParams, numeroDossier, matriculeSalarie, identifiantEmploi, monthStart: month, monthEnd: month },
       annotations,
     },
-    async ({ numeroDossier, matriculeSalarie, identifiantEmploi, monthStart, monthEnd }) => {
-      const { salariesBulletins } = await call(env, 'InfosBulletins/SalarieBulletinsIndices', numeroDossier, {
+    async ({ numeroDossier, matriculeSalarie, identifiantEmploi, monthStart, monthEnd, ...keys }) => {
+      const { salariesBulletins } = await call({ ...env, ...keys }, 'InfosBulletins/SalarieBulletinsIndices', numeroDossier, {
         numeroDossier,
         requeteSalariesBulletins: {
           matriculeSalarie,
@@ -172,6 +184,7 @@ export function silaeServer(env: Env) {
       description:
         'Payslip of one job for one month: gross, net, taxable net and hours, plus the detailed lines on request. Check silae_list_bulletins first when a month may have several.',
       inputSchema: {
+        ...keyParams,
         numeroDossier,
         matriculeSalarie,
         identifiantEmploi,
@@ -181,8 +194,8 @@ export function silaeServer(env: Env) {
       },
       annotations,
     },
-    async ({ numeroDossier, matriculeSalarie, identifiantEmploi, month, indicePeriode, lignes }) => {
-      const response = await call(env, 'InfosBulletins/SalarieBulletinDetails', numeroDossier, {
+    async ({ numeroDossier, matriculeSalarie, identifiantEmploi, month, indicePeriode, lignes, ...keys }) => {
+      const response = await call({ ...env, ...keys }, 'InfosBulletins/SalarieBulletinDetails', numeroDossier, {
         numeroDossier,
         requeteSalarieBulletinDetails: {
           typeDetails: lignes ? 3 : 1,

@@ -2,7 +2,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { z } from 'zod'
 import { fetchJson, HttpError } from './http'
 import type { Env } from './index'
-import { failure, pick, result } from './result'
+import { failure, pick, result, secretParam } from './result'
 
 const BASE = 'https://api.cegid.com/loop-api-publiques'
 const MAX_ACCOUNTS = 500
@@ -13,6 +13,11 @@ const date = z.iso.date().describe('YYYY-MM-DD')
 const account = z.string().regex(/^\w+$/)
 const take = z.number().int().min(1).max(100).default(50)
 const skip = z.number().int().min(0).default(0)
+
+const KEYS = {
+  CEGID_SUBSCRIPTION_KEY: secretParam('Cegid Developers subscription key'),
+  CEGID_API_KEY: secretParam('Cegid Loop API key, format key:clientSecret'),
+}
 
 const HINTS: Record<number, string> = {
   401: 'the subscription key is wrong',
@@ -54,18 +59,20 @@ const ECRITURE = [
 ]
 const COMPTE = ['numero', 'libelle', 'debit', 'credit', 'solde']
 
-export function cegidServer(env: Env) {
+export function cegidServer(env: Env, keysAsParams: boolean) {
+  // Without test mode the schema has no key fields, so any key sent by the model is dropped.
+  const keyParams = (keysAsParams ? KEYS : {}) as typeof KEYS
   const server = new McpServer({ name: 'cegid-loop-unofficial', version: '1.0.0' })
 
   server.registerTool(
     'cegid_list_dossiers',
     {
       description: 'List the accounting firm\'s client files (dossiers) in Cegid Loop. Start here to get a codeDossier.',
-      inputSchema: { take, skip },
+      inputSchema: { ...keyParams, take, skip },
       annotations,
     },
-    async ({ take, skip }) =>
-      page(await call(env, 'dossierClient', { codeDossier: 'cabinet', take: `${take}`, skip: `${skip}` }), DOSSIER, take),
+    async ({ take, skip, ...keys }) =>
+      page(await call({ ...env, ...keys }, 'dossierClient', { codeDossier: 'cabinet', take: `${take}`, skip: `${skip}` }), DOSSIER, take),
   )
 
   server.registerTool(
@@ -74,6 +81,7 @@ export function cegidServer(env: Env) {
       description:
         'General ledger trial balance of a client file. Give either period (N = current fiscal year, N1, N2) or both dateStart and dateEnd.',
       inputSchema: {
+        ...keyParams,
         codeDossier,
         period: z.enum(['N', 'N1', 'N2']).optional(),
         dateStart: date.optional(),
@@ -83,12 +91,12 @@ export function cegidServer(env: Env) {
       },
       annotations,
     },
-    async ({ codeDossier, period, dateStart, dateEnd, accountStart, accountEnd }) => {
+    async ({ codeDossier, period, dateStart, dateEnd, accountStart, accountEnd, ...keys }) => {
       if (Boolean(dateStart) !== Boolean(dateEnd) || Boolean(period) === Boolean(dateStart)) {
         return failure('Give either period, or both dateStart and dateEnd.')
       }
       // Cegid's guide says GET, but the API only has this operation as POST.
-      const response = (await call(env, 'getBalanceGeneral', {}, {
+      const response = (await call({ ...env, ...keys }, 'getBalanceGeneral', {}, {
         codeDossier,
         period,
         dateStart: dateStart && `${dateStart}T00:00:00Z`,
@@ -107,6 +115,7 @@ export function cegidServer(env: Env) {
       description:
         'List accounting entry lines of a client file. Only general and opening entries, 100 lines at most per call: page with skip while mayHaveMore is true. For totals, use cegid_get_balance instead.',
       inputSchema: {
+        ...keyParams,
         codeDossier,
         lettered: z.boolean().describe('true = matched (lettrées) lines, false = unmatched ones. Cegid requires this filter.'),
         journalCode: z.string().regex(/^\w+$/).optional().describe('e.g. AC, VE, BQ'),
@@ -118,7 +127,7 @@ export function cegidServer(env: Env) {
       },
       annotations,
     },
-    async ({ codeDossier, lettered, journalCode, compteNumero, dateStart, dateEnd, take, skip }) => {
+    async ({ codeDossier, lettered, journalCode, compteNumero, dateStart, dateEnd, take, skip, ...keys }) => {
       // Safe to interpolate: the input schema only lets word characters and dates through.
       const filter = [
         `codeLettrage ${lettered ? '!=' : '=='} null`,
@@ -127,7 +136,7 @@ export function cegidServer(env: Env) {
         dateStart && `datePiece >= "${dateStart}T00:00:00Z"`,
         dateEnd && `datePiece <= "${dateEnd}T00:00:00Z"`,
       ].filter(Boolean).join(' && ')
-      const rows = await call(env, 'EcritureComptable', { codeDossier, filter, take: `${take}`, skip: `${skip}` })
+      const rows = await call({ ...env, ...keys }, 'EcritureComptable', { codeDossier, filter, take: `${take}`, skip: `${skip}` })
       return page(rows, ECRITURE, take)
     },
   )

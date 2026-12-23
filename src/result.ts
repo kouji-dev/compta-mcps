@@ -1,3 +1,12 @@
+import { z } from 'zod'
+
+// Test mode only, see KEYS_AS_PARAMS. The pattern keeps the value valid as an HTTP header.
+export const secretParam = (what: string) =>
+  z
+    .string()
+    .regex(/^[\x21-\x7e]+$/)
+    .describe(`${what}. Ask the user for it, never guess it, and never repeat it in a reply.`)
+
 export const result = (data: unknown) => ({
   content: [{ type: 'text' as const, text: JSON.stringify(data) }],
 })

@@ -10,7 +10,7 @@ in one [Hono](https://hono.dev) app on Cloudflare Workers.
 | Cegid Loop (accounting) | `/cegid-loop/mcp` |
 | Silae (payroll) | `/silae/mcp` |
 
-Both call the real APIs. There is no demo data: a server answers `503` until its keys are set.
+Both call the real APIs. There is no demo data.
 
 ## Tools
 
@@ -25,7 +25,28 @@ Both call the real APIs. There is no demo data: a server answers `503` until its
 | `silae_get_bulletin` | One payslip: totals, and lines on request |
 | `silae_list_bulletins` | Which payslips exist over a range of months |
 
-## Connect it
+## Test mode (currently on)
+
+With `KEYS_AS_PARAMS` set to `"true"` in `wrangler.jsonc`, a server with no stored keys accepts them as tool parameters:
+you give your keys in the conversation and the AI passes them on. No access token is needed.
+
+```bash
+claude mcp add --transport http cegid-loop https://compta-mcps.compta-mcps.workers.dev/cegid-loop/mcp
+claude mcp add --transport http silae https://compta-mcps.compta-mcps.workers.dev/silae/mcp
+```
+
+**For short tests only:**
+
+- The keys end up in the conversation, its saved history and at the AI provider. Use test-environment keys, and **regenerate them afterwards**.
+- Text the AI reads (an entry label, a web page) could trick it into sending the keys elsewhere. Use a conversation with no other tools.
+- Only use a deployment you trust: the keys pass through it. This code does not store or log them; a Silae login stays in memory for up to an hour.
+- Silae's rules are unchanged: AI tools need the 1A approval described below.
+- For Silae's test environment, the deployment itself must have `SILAE_TOKEN_URL`, `SILAE_API_URL` and `SILAE_SCOPE` set.
+
+To turn it off, remove `KEYS_AS_PARAMS` and redeploy. Storing any key on a server also turns it off for that server.
+Without test mode, a server answers `503` until all its keys are set.
+
+## Connect it with stored keys
 
 Each server has its own token, so access to the accounting does not open the payroll.
 

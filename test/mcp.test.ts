@@ -48,9 +48,9 @@ const post = (path: string, method: string, params: object, token?: string, env:
     env,
   )
 
-async function tool(name: string, args: object) {
+async function tool(name: string, args: object, env: object = ENV) {
   const [path, token] = name.startsWith('cegid') ? [CEGID, 'cegid-token'] : [SILAE, 'silae-token']
-  const { result } = (await (await post(path, 'tools/call', { name, arguments: args }, token)).json()) as any
+  const { result } = (await (await post(path, 'tools/call', { name, arguments: args }, token, env)).json()) as any
   const text = result.content[0].text as string
   return { isError: result.isError as boolean | undefined, text, data: result.isError ? undefined : JSON.parse(text) }
 }
@@ -70,6 +70,37 @@ test('each server needs its own token and its full configuration', async () => {
     expect((await post(SILAE, 'tools/list', {}, 'silae-token', { ...ENV, [name]: '' })).status).toBe(503)
   }
   expect((await app.request(CEGID, { headers: { Authorization: 'Bearer cegid-token' } }, ENV)).status).toBe(405)
+})
+
+const TEST_MODE = { KEYS_AS_PARAMS: 'true' }
+const SILAE_KEYS = { SILAE_CLIENT_ID: 'mine', SILAE_CLIENT_SECRET: 'x', SILAE_SUBSCRIPTION_KEY: 'sub' }
+
+test('test mode: keys are required parameters and are the ones used', async () => {
+  upstream(json([]))
+  expect((await tool('cegid_list_dossiers', {}, TEST_MODE)).isError).toBe(true)
+  expect(calls).toHaveLength(0)
+  await tool('cegid_list_dossiers', { CEGID_SUBSCRIPTION_KEY: 'mine', CEGID_API_KEY: 'k:s' }, TEST_MODE)
+  expect(calls[0].init.headers).toMatchObject({ 'Ocp-Apim-Subscription-Key': 'mine', 'x-apikey': 'k:s' })
+})
+
+test('test mode never opens a server that has stored keys, and params cannot replace them', async () => {
+  expect((await post(CEGID, 'tools/list', {}, undefined, { ...ENV, ...TEST_MODE })).status).toBe(401)
+  expect((await post(CEGID, 'tools/list', {}, undefined, { ...TEST_MODE, CEGID_API_KEY: 'x' })).status).toBe(503)
+  expect((await post(CEGID, 'tools/list', {}, undefined, {})).status).toBe(503)
+  upstream(json([]))
+  await tool('cegid_list_dossiers', { CEGID_API_KEY: 'other' }, { ...ENV, ...TEST_MODE })
+  expect(calls[0].init.headers).toMatchObject({ 'x-apikey': 'key:secret' })
+})
+
+test('test mode: a Silae login is never shared between different keys', async () => {
+  upstream(json({ listeDossiers: [] }))
+  for (const secret of ['x', 'x', 'wrong']) {
+    await tool('silae_list_dossiers', { ...SILAE_KEYS, SILAE_CLIENT_SECRET: secret }, TEST_MODE)
+  }
+  expect(calls.map((c) => c.url.pathname.split('/').pop())).toEqual([
+    'token', 'ListeDossiers', 'ListeDossiers', 'token', 'ListeDossiers',
+  ])
+  expect(calls[4].init.headers).toMatchObject({ Authorization: 'Bearer t4' })
 })
 
 test('cegid entries: sends the filter and keys, drops unlisted fields', async () => {

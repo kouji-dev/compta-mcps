@@ -13,6 +13,8 @@ export type Env = {
   SILAE_CLIENT_SECRET: string
   SILAE_SUBSCRIPTION_KEY: string
   SILAE_MCP_TOKEN: string
+  // TEST ONLY: "true" lets the AI pass the API keys as tool parameters, without an access token.
+  KEYS_AS_PARAMS?: string
   // Only for Silae's test environment, which has its own addresses.
   SILAE_TOKEN_URL?: string
   SILAE_API_URL?: string
@@ -20,7 +22,7 @@ export type Env = {
 }
 
 // One token per server, so that access to the accounting does not open the payroll.
-const servers: { path: string; create: (env: Env) => McpServer; token: keyof Env; secrets: (keyof Env)[] }[] = [
+const servers: { path: string; create: (env: Env, keysAsParams: boolean) => McpServer; token: keyof Env; secrets: (keyof Env)[] }[] = [
   {
     path: '/cegid-loop/mcp',
     create: cegidServer,
@@ -35,6 +37,10 @@ const servers: { path: string; create: (env: Env) => McpServer; token: keyof Env
   },
 ]
 
+// Any stored secret turns this off for that server, so stored keys are never reachable without the token.
+const keysAsParams = (env: Env, names: (keyof Env)[]) =>
+  env.KEYS_AS_PARAMS === 'true' && names.every((name) => !env[name])
+
 const app = new Hono<{ Bindings: Env }>()
 
 app.get('/', (c) =>
@@ -47,6 +53,7 @@ app.get('/', (c) =>
 
 for (const { path, create, token, secrets } of servers) {
   app.use(path, async (c, next) => {
+    if (keysAsParams(c.env, [token, ...secrets])) return next()
     const missing = [token, ...secrets].filter((name) => !c.env[name])
     if (missing.length) return c.json({ error: `Not configured, missing: ${missing.join(', ')}` }, 503)
     return bearerAuth({ token: c.env[token]! })(c as Context, next)
@@ -58,7 +65,7 @@ for (const { path, create, token, secrets } of servers) {
       sessionIdGenerator: undefined,
       enableJsonResponse: true,
     })
-    await create(c.env).connect(transport)
+    await create(c.env, keysAsParams(c.env, [token, ...secrets])).connect(transport)
     return transport.handleRequest(c.req.raw)
   })
 
