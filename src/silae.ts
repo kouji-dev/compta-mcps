@@ -1,65 +1,204 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { z } from 'zod'
-import { failure, result } from './result'
+import { fetchJson, HttpError } from './http'
+import type { Env } from './index'
+import { pick, result } from './result'
 
-// Mock only, on purpose: Silae forbids connecting AI tools to its API without an approved
-// "modèle 1A" configuration. See README before adding any real call.
-// Invented data; field names follow Silae's OpenAPI file (2026-11-13).
-const dossiers = [
-  { numero: 'DEMO-01', raisonSociale: 'BOULANGERIE FICTIVE SARL', siret: '00000000100001' },
-  { numero: 'DEMO-02', raisonSociale: 'STUDIO IMAGINAIRE SAS', siret: '00000000200001' },
-]
-const salaries = [
-  { numeroDossier: 'DEMO-01', matriculeSalarie: '00001', nomAffiche: 'EXEMPLE Alice', intituleEmploi: 'Boulangère', brut: 2300, netAPayer: 1794 },
-  { numeroDossier: 'DEMO-01', matriculeSalarie: '00002', nomAffiche: 'SPECIMEN Bruno', intituleEmploi: 'Vendeur', brut: 1900, netAPayer: 1482 },
-  { numeroDossier: 'DEMO-02', matriculeSalarie: '00001', nomAffiche: 'FICTIF Camille', intituleEmploi: 'Graphiste', brut: 2800, netAPayer: 2184 },
-]
-const periods = ['2026-10', '2026-11']
+// Silae only allows AI tools on an approved "modèle 1A" configuration. See README before setting any key.
+const TOKEN_URL = 'https://payroll-api-auth.silae.fr/oauth2/v2.0/token'
+const API_URL = 'https://payroll-api.silae.fr/payroll'
+const SCOPE = 'https://silaecloudb2c.onmicrosoft.com/36658aca-9556-41b7-9e48-77e90b006f34/.default'
 
 const annotations = { readOnlyHint: true }
-const numeroDossier = z.string().describe('Payroll file number, from silae_list_dossiers')
+const header = /^[\x21-\x7e]([\x20-\x7e]*[\x21-\x7e])?$/
+const numeroDossier = z.string().regex(header).describe('Payroll file number, from silae_list_dossiers')
+const matriculeSalarie = z.string().min(1).describe('Employee number, from silae_list_salaries')
+const identifiantEmploi = z.number().int().describe('Job id, from silae_list_emplois')
+const month = z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/).describe('YYYY-MM')
 
-export function silaeServer() {
-  const server = new McpServer({ name: 'silae-mock-unofficial', version: '0.1.0' })
+// Kept between requests: Silae limits token requests and asks for tokens to be reused for their 60 minutes.
+let cached: { value: string; expiresAt: number } | undefined
+
+async function accessToken(env: Env) {
+  if (cached && cached.expiresAt > Date.now() + 60_000) return cached.value
+  const token = (await fetchJson(env.SILAE_TOKEN_URL || TOKEN_URL, {
+    method: 'POST',
+    body: new URLSearchParams({
+      grant_type: 'client_credentials',
+      client_id: env.SILAE_CLIENT_ID,
+      client_secret: env.SILAE_CLIENT_SECRET,
+      scope: env.SILAE_SCOPE || SCOPE,
+    }),
+  })) as { access_token?: string; expires_in?: number | string }
+  if (!token.access_token) throw new Error('Silae returned no access token')
+  cached = { value: token.access_token, expiresAt: Date.now() + Number(token.expires_in ?? 0) * 1000 }
+  return cached.value
+}
+
+async function call(env: Env, path: string, dossier: string, body: object) {
+  const send = async () =>
+    fetchJson(`${env.SILAE_API_URL || API_URL}/v1/${path}`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${await accessToken(env)}`,
+        'Ocp-Apim-Subscription-Key': env.SILAE_SUBSCRIPTION_KEY,
+        // Must be present even when no file is targeted.
+        dossiers: dossier,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+    })
+  try {
+    return (await send().catch((error) => {
+      // The token may have been revoked before its expiry: try once with a new one.
+      if (!(error instanceof HttpError) || error.status !== 401 || !cached) throw error
+      cached = undefined
+      return send()
+    })) as Record<string, unknown>
+  } catch (error) {
+    if (!(error instanceof HttpError)) throw error
+    throw new Error(`Silae answered HTTP ${error.status} on ${path}: ${reason(error.body)}`)
+  }
+}
+
+function reason(body: string) {
+  try {
+    const { errors, error, error_description } = JSON.parse(body)
+    return errors?.map((e: { message?: string }) => e.message).join('; ') ?? error_description ?? error ?? 'no details'
+  } catch {
+    return 'no details (Silae is under maintenance every day from 01:00 to 05:00, Paris time)'
+  }
+}
+
+const DOSSIER = ['numero', 'raisonSociale', 'siret', 'etatDossier']
+const EMPLOI = ['identifiantEmploi', 'libelleEmploi', 'typeContrat', 'dateDebut', 'dateFin']
+const LIGNE = [
+  'codeLibelle', 'libelle', 'baseSalariale', 'tauxOuMontantSalarial', 'resultatSalarial',
+  'basePatronale', 'tauxOuMontantPatronal', 'resultatPatronal',
+]
+const ETATS = { inactif: 0, en_montage: 1, en_production: 2 }
+
+export function silaeServer(env: Env) {
+  const server = new McpServer({ name: 'silae-unofficial', version: '1.0.0' })
 
   server.registerTool(
     'silae_list_dossiers',
-    { description: 'List payroll client files (dossiers). Demo data only.', annotations },
-    async () => result('mock', dossiers),
+    {
+      description: 'List payroll client files (dossiers) in Silae. Start here to get a numeroDossier.',
+      inputSchema: {
+        search: z.string().optional().describe('Part of the company name or file number'),
+        etat: z.enum(['inactif', 'en_montage', 'en_production']).default('en_production'),
+        take: z.number().int().min(1).max(100).default(50),
+        skip: z.number().int().min(0).default(0),
+      },
+      annotations,
+    },
+    async ({ search = '', etat, take, skip }) => {
+      const { listeDossiers } = await call(env, 'InfosTechniquesDossiers/ListeDossiers', '', {
+        typeDossiers: 0,
+        etatDossier: ETATS[etat],
+      })
+      const rows = pick(listeDossiers, DOSSIER).filter((d) =>
+        `${d.numero} ${d.raisonSociale}`.toLowerCase().includes(search.toLowerCase()),
+      )
+      return result({ total: rows.length, rows: rows.slice(skip, skip + take) })
+    },
   )
 
   server.registerTool(
     'silae_list_salaries',
-    { description: 'List the employees of a payroll file. Demo data only.', inputSchema: { numeroDossier }, annotations },
-    async ({ numeroDossier }) =>
-      result(
-        'mock',
-        salaries
-          .filter((s) => s.numeroDossier === numeroDossier)
-          .map(({ matriculeSalarie, nomAffiche }) => ({ matriculeSalarie, nomAffiche })),
-      ),
+    {
+      description: 'List the employees of a payroll file who are active on a given date.',
+      inputSchema: { numeroDossier, date: z.iso.date().describe('YYYY-MM-DD') },
+      annotations,
+    },
+    async ({ numeroDossier, date }) => {
+      const { listeSalariesInformations } = await call(env, 'InfosSalaries/ListeSalaries', numeroDossier, {
+        numeroDossier,
+        listeSalariesOptions: { optionActifALaDate: `${date}T00:00:00` },
+      })
+      // Silae also returns social security numbers and emails here: they stop at pick().
+      return result(pick(listeSalariesInformations, ['matriculeSalarie', 'nomAffiche']))
+    },
+  )
+
+  server.registerTool(
+    'silae_list_emplois',
+    {
+      description: 'List the jobs (contracts) of an employee, past and current. Payslips are attached to a job.',
+      inputSchema: { numeroDossier, matriculeSalarie },
+      annotations,
+    },
+    async ({ numeroDossier, matriculeSalarie }) => {
+      const { syntheseCarriere } = await call(env, 'InfosSalaries/SalarieSyntheseCarriere', numeroDossier, {
+        numeroDossier,
+        matriculeSalarie,
+      })
+      return result(pick(syntheseCarriere, EMPLOI))
+    },
+  )
+
+  server.registerTool(
+    'silae_list_bulletins',
+    {
+      description:
+        'List which payslips exist for an employee\'s job over a range of months. A month can have several, each with its own indicePeriode.',
+      inputSchema: { numeroDossier, matriculeSalarie, identifiantEmploi, monthStart: month, monthEnd: month },
+      annotations,
+    },
+    async ({ numeroDossier, matriculeSalarie, identifiantEmploi, monthStart, monthEnd }) => {
+      const { salariesBulletins } = await call(env, 'InfosBulletins/SalarieBulletinsIndices', numeroDossier, {
+        numeroDossier,
+        requeteSalariesBulletins: {
+          matriculeSalarie,
+          identifiantEmploi,
+          periodeDebut: `${monthStart}-01T00:00:00`,
+          periodeFin: `${monthEnd}-01T00:00:00`,
+          bulletinsOriginauxSeulement: false,
+        },
+      })
+      return result(
+        pick(salariesBulletins, ['periode', 'indices']).map(({ periode, indices }) => ({
+          periode,
+          indices: pick(indices, ['indicePeriode']).map((i) => i.indicePeriode),
+        })),
+      )
+    },
   )
 
   server.registerTool(
     'silae_get_bulletin',
     {
-      description: `Payslip totals of one employee for one month. Demo data only, months available: ${periods.join(', ')}.`,
+      description:
+        'Payslip of one job for one month: gross, net, taxable net and hours, plus the detailed lines on request. Check silae_list_bulletins first when a month may have several.',
       inputSchema: {
         numeroDossier,
-        matriculeSalarie: z.string().describe('Employee number, from silae_list_salaries'),
-        periode: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/).describe('YYYY-MM'),
+        matriculeSalarie,
+        identifiantEmploi,
+        month,
+        indicePeriode: z.number().int().optional().describe('Which payslip of the month. Default: the first one generated.'),
+        lignes: z.boolean().default(false).describe('Include every payslip line. Only when the totals are not enough.'),
       },
       annotations,
     },
-    async ({ numeroDossier, matriculeSalarie, periode }) => {
-      const salarie = salaries.find((s) => s.numeroDossier === numeroDossier && s.matriculeSalarie === matriculeSalarie)
-      if (!salarie || !periods.includes(periode)) return failure('No payslip for this employee and month.')
-      const { intituleEmploi, brut, netAPayer } = salarie
-      return result('mock', {
-        matriculeSalarie,
-        periode: `${periode}-01T00:00:00`,
-        intituleEmploi,
-        bulletins: [{ entete: { bulletinOriginal: true, brut, netAPayer, heuresNormales: 151.67 } }],
+    async ({ numeroDossier, matriculeSalarie, identifiantEmploi, month, indicePeriode, lignes }) => {
+      const response = await call(env, 'InfosBulletins/SalarieBulletinDetails', numeroDossier, {
+        numeroDossier,
+        requeteSalarieBulletinDetails: {
+          typeDetails: lignes ? 3 : 1,
+          matriculeSalarie,
+          identifiantEmploi,
+          periode: `${month}-01T00:00:00`,
+          indicePeriode,
+        },
+      })
+      return result({
+        periode: response.periode,
+        intituleEmploi: response.intituleEmploi,
+        bulletins: pick(response.bulletins, ['entete', 'lignesBulletin']).map(({ entete, lignesBulletin }) => ({
+          entete,
+          ...(lignes ? { lignes: pick(lignesBulletin, LIGNE) } : {}),
+        })),
       })
     },
   )

@@ -5,10 +5,12 @@ in one [Hono](https://hono.dev) app on Cloudflare Workers.
 
 **Unofficial.** Not affiliated with, or endorsed by, Cegid or Silae.
 
-| Server | Path | Data today |
-|---|---|---|
-| Cegid Loop (accounting) | `/cegid-loop/mcp` | Invented data; real API once keys are set |
-| Silae (payroll) | `/silae/mcp` | **Invented data only**, no code calls Silae |
+| Server | Path |
+|---|---|
+| Cegid Loop (accounting) | `/cegid-loop/mcp` |
+| Silae (payroll) | `/silae/mcp` |
+
+Both call the real APIs. There is no demo data: a server answers `503` until its keys are set.
 
 ## Tools
 
@@ -17,22 +19,24 @@ in one [Hono](https://hono.dev) app on Cloudflare Workers.
 | `cegid_list_dossiers` | Client files |
 | `cegid_get_balance` | Trial balance, by fiscal period or date range |
 | `cegid_list_ecritures` | Accounting entry lines, filtered |
-| `silae_list_dossiers` | Payroll files (demo) |
-| `silae_list_salaries` | Employees of a file (demo) |
-| `silae_get_bulletin` | Payslip totals for a month (demo) |
+| `silae_list_dossiers` | Payroll files, searchable by name |
+| `silae_list_salaries` | Employees active on a date |
+| `silae_list_emplois` | An employee's jobs; payslips are attached to a job |
+| `silae_get_bulletin` | One payslip: totals, and lines on request |
+| `silae_list_bulletins` | Which payslips exist over a range of months |
 
 ## Connect it
+
+Each server has its own token, so access to the accounting does not open the payroll.
 
 Claude Code:
 
 ```bash
-claude mcp add --transport http cegid-loop https://compta-mcps.compta-mcps.workers.dev/cegid-loop/mcp
-claude mcp add --transport http silae https://compta-mcps.compta-mcps.workers.dev/silae/mcp
+claude mcp add --transport http cegid-loop https://compta-mcps.compta-mcps.workers.dev/cegid-loop/mcp --header "Authorization: Bearer <CEGID_MCP_TOKEN>"
+claude mcp add --transport http silae https://compta-mcps.compta-mcps.workers.dev/silae/mcp --header "Authorization: Bearer <SILAE_MCP_TOKEN>"
 ```
 
-claude.ai: Settings > Connectors > Add custom connector, then paste a URL.
-
-Try: *"List the Cegid client files, then show the balance of DEMO001 for October 2026."*
+claude.ai: add a custom connector with the URL, choose the **API key** sign-in, header `Authorization: Bearer`, and paste the token.
 
 ## What is left for you to do
 
@@ -53,7 +57,7 @@ The ban is described as temporary, until Silae's own official MCP is released.
 - [ ] The firm asks Silae for a **1A configuration dedicated to an AI tool** (message below).
 - [ ] The firm and the developer sign a confidentiality and GDPR subcontracting agreement.
 - [ ] Silae approves **in writing**, and provides test environment access, `ClientID`, `ClientSecret` and `SubscriptionKey`.
-- [ ] Only then: add the real calls (next section).
+- [ ] Only then: set the secrets (below).
 
 If the official Silae MCP ships first, use it and delete `src/silae.ts`.
 
@@ -71,24 +75,23 @@ If the official Silae MCP ships first, use it and delete `src/silae.ts`.
 
 </details>
 
-#### Once Silae has approved: what to build
+#### Once Silae has approved: switch it on
 
-Not built yet. Everything goes in `src/silae.ts`, plus the same token check `/cegid-loop/mcp` has in `src/index.ts`.
+**Do not set these keys before the written approval.** Setting them connects an AI tool to Silae's API.
 
-1. Token: `POST https://payroll-api-auth.silae.fr/oauth2/v2.0/token` (OAuth2 client credentials). Valid 60 minutes, token requests are rate limited, so reuse it.
-2. Calls: `POST https://payroll-api.silae.fr/payroll/...` with headers `Authorization: Bearer`, `Ocp-Apim-Subscription-Key` and `dossiers` (present but empty when no file applies).
-3. Replace the mock data:
+In Silae, limit the access configuration to the read functions (group DATA001) and to the files you need.
 
-| Tool | Endpoint |
-|---|---|
-| `silae_list_dossiers` | `/v1/InfosTechniquesDossiers/ListeDossiers` |
-| `silae_list_salaries` | `/v1/InfosSalaries/ListeSalaries` (drop `numeroSecuriteSociale`, `mel`, `melPerso`) |
-| `silae_get_bulletin` | `/v1/InfosBulletins/SalarieBulletinDetails` |
+```bash
+pnpm exec wrangler secret put SILAE_MCP_TOKEN          # long random value, different from the Cegid one
+pnpm exec wrangler secret put SILAE_CLIENT_ID
+pnpm exec wrangler secret put SILAE_CLIENT_SECRET
+pnpm exec wrangler secret put SILAE_SUBSCRIPTION_KEY
+```
 
-The test environment has its own URLs, sent by Silae. No calls between 01:00 and 05:00 Paris time (daily maintenance).
-Check these details against Silae's current documentation: some come from third-party copies of it.
+Start with Silae's test environment: also set `SILAE_TOKEN_URL`, `SILAE_API_URL` and `SILAE_SCOPE` to the values Silae sends.
+Delete those three to move to production.
 
-### Cegid Loop: get keys, then switch to live
+### Cegid Loop: get keys, then switch it on
 
 Cegid's API terms do not mention AI. They do forbid giving API data to third parties without the proper licences,
 and an AI provider receives whatever the tools return. So ask first.
@@ -98,23 +101,17 @@ and an AI provider receives whatever the tools return. So ask first.
 - [ ] Create the **subscription key** on [developers.cegid.com](https://developers.cegid.com) (Subscription menu).
 - [ ] Generate a **Loop APIKey Standard (P04448)**, free, in CegidLife. Save the key and secret: they are shown once.
 - [ ] Activate that key in Loop's **LoopHub**, for the client files concerned.
-- [ ] Set the three secrets, `MCP_TOKEN` first (a long random value):
+- [ ] Set the three secrets:
 
 ```bash
-pnpm exec wrangler secret put MCP_TOKEN
+pnpm exec wrangler secret put CEGID_MCP_TOKEN          # long random value
 pnpm exec wrangler secret put CEGID_API_KEY            # format key:clientSecret
 pnpm exec wrangler secret put CEGID_SUBSCRIPTION_KEY
 ```
 
-- [ ] Reconnect with the token:
-
-```bash
-claude mcp add --transport http cegid-loop https://compta-mcps.compta-mcps.workers.dev/cegid-loop/mcp --header "Authorization: Bearer <MCP_TOKEN>"
-```
-
 - [ ] Test on a non-client file first and compare with what Loop shows.
 
-To go back to mock mode, delete both `CEGID_*` secrets with `wrangler secret delete`.
+To switch a server off, delete its token: `pnpm exec wrangler secret delete CEGID_MCP_TOKEN`.
 
 <details><summary>Message to send to Cegid</summary>
 
@@ -138,16 +135,17 @@ pnpm typecheck
 pnpm run deploy
 ```
 
-For local live mode, copy `.dev.vars.example` to `.dev.vars` (gitignored).
+To run it locally with real keys, copy `.dev.vars.example` to `.dev.vars` (gitignored).
 
 ## Limits
 
-- **Live Cegid mode has never run against the real API.** It follows the public docs. The balance call is the least certain: the guide says `GET`, but shows a JSON body, so this uses `POST`.
-- **Mock servers are public**, no login. Fine for invented data only.
-- **One shared token in live mode.** No per-user access or audit log: everyone holding it sees every file the key can read. Clients that cannot send a custom header cannot connect; those need OAuth.
-- **Entries:** 100 lines per call, general and opening entries only, and matched and unmatched lines are separate queries. A full ledger needs Cegid's FEC export (in beta), not included.
-- **Balance:** cut at 500 accounts, with `truncated: true`. Narrow it with `accountStart` and `accountEnd`.
-- **Failures:** Cegid calls time out after 25 seconds and are not retried. The model gets the HTTP status only.
+- **Never run with valid keys yet.** Addresses and login formats were checked against the real servers, but field names come from the documentation. Compare the first results with what Loop and Silae show on screen.
+- **One shared token per server.** No per-user access and no audit log: everyone holding a token sees every file its keys can read. Change the token when someone leaves.
+- **What reaches the AI provider:** employee names, pay amounts, company names and entry labels. Social security numbers, emails and Cegid contact details are removed.
+- **Cegid entries:** 100 lines per call, general and opening entries only, matched and unmatched lines in separate queries. A full ledger needs Cegid's FEC export (in beta), not included.
+- **Cegid balance:** cut at 500 accounts, with `truncated: true`. Narrow it with `accountStart` and `accountEnd`.
+- **Silae maintenance:** calls may fail every day from 01:00 to 05:00, Paris time.
+- **Silae payslips:** without `indicePeriode`, Silae returns the first payslip generated that month, which may not be the final one.
+- **Failures:** calls time out after 25 seconds. Temporary errors (429, 502, 503, 504) are tried 3 times in total, unless the API asks for a wait over 10 seconds.
 - **Read-only.** Nothing can be created, changed or deleted.
-- **Personal data:** contact details and technical ids are removed, but entry labels can still contain names.
 - **Cloudflare free plan** has daily request and CPU limits; past them, requests fail until reset.
